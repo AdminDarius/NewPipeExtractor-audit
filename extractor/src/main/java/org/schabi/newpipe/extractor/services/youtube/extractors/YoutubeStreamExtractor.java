@@ -66,6 +66,7 @@ import org.schabi.newpipe.extractor.localization.TimeAgoParser;
 import org.schabi.newpipe.extractor.localization.TimeAgoPatternsManager;
 import org.schabi.newpipe.extractor.services.youtube.ItagItem;
 import org.schabi.newpipe.extractor.services.youtube.PoTokenProvider;
+import org.schabi.newpipe.extractor.services.youtube.PoTokenResult;
 import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager;
 import org.schabi.newpipe.extractor.services.youtube.YoutubeMetaInfoHelper;
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper;
@@ -123,6 +124,18 @@ public class YoutubeStreamExtractor extends StreamExtractor {
 
     private JsonObject playerResponse;
     private JsonObject nextResponse;
+
+    @Nullable
+    private JsonObject webStreamingData;
+    @Nullable
+    private JsonObject webPlayerResponse;
+    @Nullable
+    private String webCpn;
+    @Nullable
+    private String webStreamingPoToken;
+
+    @Nullable
+    private static volatile PoTokenProvider poTokenProvider;
 
     @Nullable
     private JsonObject visionOsStreamingData;
@@ -685,6 +698,10 @@ public class YoutubeStreamExtractor extends StreamExtractor {
 
         // We cannot store the subtitles list because the media format may change
         final List<SubtitlesStream> subtitlesToReturn = new ArrayList<>();
+        if (playerCaptionsTracklistRenderer == null
+                || !playerCaptionsTracklistRenderer.has("captionTracks")) {
+            return subtitlesToReturn;
+        }
         final JsonArray captionsArray = playerCaptionsTracklistRenderer.getArray("captionTracks");
         // TODO: use this to apply auto translation to different language from a source language
         // final JsonArray autoCaptionsArray = renderer.getArray("translationLanguages");
@@ -831,7 +848,27 @@ public class YoutubeStreamExtractor extends StreamExtractor {
         final Localization localization = getExtractorLocalization();
         final ContentCountry contentCountry = getExtractorContentCountry();
 
-        fetchVisionOsClient(localization, contentCountry, videoId);
+        // Try WEB with PoToken first, then keep VISIONOS as the preferred
+        // response whenever it is available.
+        fetchWebClientStreamingData(localization, contentCountry, videoId);
+
+        try {
+            fetchVisionOsClient(localization, contentCountry, videoId);
+        } catch (final org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException e) {
+            throw e;
+        } catch (final IOException | ExtractionException e) {
+            if (webPlayerResponse == null) {
+                throw e;
+            }
+
+            // VISIONOS may be temporarily blocked. Use the validated WEB
+            // response for metadata and stream information in that case.
+            playerResponse = webPlayerResponse;
+            final JsonObject captions = playerResponse.getObject(CAPTIONS);
+            playerCaptionsTracklistRenderer = captions == null
+                    ? null : captions.getObject(PLAYER_CAPTIONS_TRACKLIST_RENDERER);
+        }
+
         setStreamType();
 
         fetchWebClientMetadataAndSetThumbnails(localization, contentCountry, videoId);
@@ -946,27 +983,79 @@ public class YoutubeStreamExtractor extends StreamExtractor {
                 .getObject(PLAYER_CAPTIONS_TRACKLIST_RENDERER);
     }
 
+    private void fetchWebClientStreamingData(
+            @Nonnull final Localization localization,
+            @Nonnull final ContentCountry contentCountry,
+            @Nonnull final String videoId) {
+        webStreamingData = null;
+        webPlayerResponse = null;
+        webCpn = null;
+        webStreamingPoToken = null;
+
+        final PoTokenProvider provider = poTokenProvider;
+        if (provider == null) {
+            return;
+        }
+
+        try {
+            final PoTokenResult tokens = provider.getWebClientPoToken(videoId);
+
+            // Both tokens and their visitorData must belong to the same WEB client context.
+            if (tokens == null
+                    || isNullOrEmpty(tokens.visitorData)
+                    || isNullOrEmpty(tokens.playerRequestPoToken)
+                    || isNullOrEmpty(tokens.streamingDataPoToken)) {
+                return;
+            }
+
+            final String cpn = generateContentPlaybackNonce();
+            final JsonObject response = YoutubeStreamHelper.getWebStreamingPlayerResponse(
+                    localization, contentCountry, videoId, cpn, tokens);
+
+            checkPlayabilityStatus(response.getObject(PLAYABILITY_STATUS));
+
+            if (isPlayerResponseNotValid(response, videoId)
+                    || !response.has(STREAMING_DATA)) {
+                return;
+            }
+
+            final JsonObject streamingData = response.getObject(STREAMING_DATA);
+            if (streamingData == null
+                    || (!streamingData.has(FORMATS)
+                    && !streamingData.has(ADAPTIVE_FORMATS))) {
+                return;
+            }
+
+            webPlayerResponse = response;
+            webStreamingData = streamingData;
+            webCpn = cpn;
+            webStreamingPoToken = tokens.streamingDataPoToken;
+        } catch (final Exception ignored) {
+            // Keep the already fetched VISIONOS streams as a fallback.
+        }
+    }
+
     private void fetchWebClientMetadataAndSetThumbnails(
             @Nonnull final Localization localization,
             @Nonnull final ContentCountry contentCountry,
             @Nonnull final String videoId) {
         try {
-            final JsonObject webPlayerResponse = YoutubeStreamHelper.getWebMetadataPlayerResponse(
+            final JsonObject webMetadataResponse = YoutubeStreamHelper.getWebMetadataPlayerResponse(
                     localization, contentCountry, videoId);
 
             // Important note: we don't checkPlayabilityStatus() here, because we use this request
             // exclusively for metadata, not for extracting streams. It turns out that when
             // YouTube returns a playability status error, the metadata may still be there.
 
-            if (!isPlayerResponseNotValid(webPlayerResponse, videoId)) {
+            if (!isPlayerResponseNotValid(webMetadataResponse, videoId)) {
                 // The microformat JSON object of the content is only returned on the WEB client,
                 // so we need to store it instead of getting it directly from the playerResponse
-                playerMicroFormatRenderer = webPlayerResponse.getObject("microformat")
+                playerMicroFormatRenderer = webMetadataResponse.getObject("microformat")
                         .getObject("playerMicroformatRenderer");
 
                 // Try to use web player response thumbnails first, as they should contain higher
                 // quality ones than mobile clients
-                final JsonObject thumbnailWebJsonObj = webPlayerResponse.getObject(VIDEO_DETAILS)
+                final JsonObject thumbnailWebJsonObj = webMetadataResponse.getObject(VIDEO_DETAILS)
                         .getObject(THUMBNAIL);
                 if (thumbnailWebJsonObj.containsKey(THUMBNAILS)) {
                     thumbnailsArray = thumbnailWebJsonObj.getArray(THUMBNAILS);
@@ -1072,8 +1161,15 @@ public class YoutubeStreamExtractor extends StreamExtractor {
             final String videoId = getId();
             final List<T> streamList = new ArrayList<>();
 
+            final boolean useWeb = webStreamingData != null;
+            final JsonObject selectedStreamingData = useWeb
+                    ? webStreamingData : visionOsStreamingData;
+            final String selectedCpn = useWeb ? webCpn : visionOsCpn;
+            final String selectedPoToken = useWeb ? webStreamingPoToken : null;
+
             java.util.stream.Stream.of(
-                    new Pair<>(visionOsStreamingData, new Pair<>(visionOsCpn, (String) null)))
+                    new Pair<>(selectedStreamingData,
+                            new Pair<>(selectedCpn, selectedPoToken)))
                     .flatMap(pair -> getStreamsFromStreamingDataKey(
                             videoId,
                             pair.getFirst(),
@@ -1568,8 +1664,8 @@ public class YoutubeStreamExtractor extends StreamExtractor {
      * Set the {@link PoTokenProvider} instance to be used for fetching {@code poToken}s.
      *
      * <p>
-     * <b>This method currently doesn't do anything, as the extractor doesn't use any client
-     * supporting poTokens until SABR support is added to the extractor.</b>
+     * The provider is used for WEB player requests and WEB streaming URLs. VISIONOS remains
+     * available as a fallback when valid WEB tokens or streaming data cannot be obtained.
      * </p>
      *
      * <p>
@@ -1593,8 +1689,7 @@ public class YoutubeStreamExtractor extends StreamExtractor {
      *                        remove a provider already passed
      * @see PoTokenProvider
      */
-    @SuppressWarnings("unused")
     public static void setPoTokenProvider(@Nullable final PoTokenProvider poTokenProvider) {
-        // Nothing to do for now, see why in the Javadoc
+        YoutubeStreamExtractor.poTokenProvider = poTokenProvider;
     }
 }

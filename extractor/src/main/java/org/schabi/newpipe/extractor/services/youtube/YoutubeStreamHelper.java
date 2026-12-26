@@ -70,6 +70,43 @@ public final class YoutubeStreamHelper {
                         url, headers, body, localization)));
     }
 
+    /**
+     * Fetch streaming data using the WEB client and its matching proof-of-origin tokens.
+     */
+    @Nonnull
+    public static JsonObject getWebStreamingPlayerResponse(
+            @Nonnull final Localization localization,
+            @Nonnull final ContentCountry contentCountry,
+            @Nonnull final String videoId,
+            @Nonnull final String cpn,
+            @Nonnull final PoTokenResult poTokenResult)
+            throws IOException, ExtractionException {
+        final InnertubeClientRequestInfo requestInfo =
+                InnertubeClientRequestInfo.ofWebClient();
+        requestInfo.clientInfo.clientVersion = getClientVersion();
+        requestInfo.clientInfo.visitorData = poTokenResult.visitorData;
+
+        final Map<String, List<String>> headers = getYouTubeHeaders();
+        final JsonBuilder<JsonObject> builder = prepareJsonBuilder(
+                localization, contentCountry, requestInfo, null);
+
+        builder.object("serviceIntegrityDimensions")
+                .value("poToken", poTokenResult.playerRequestPoToken)
+                .end();
+
+        addVideoIdCpnAndOkChecks(builder, videoId, cpn);
+
+        final byte[] body = JsonWriter.string(builder.done())
+                .getBytes(StandardCharsets.UTF_8);
+
+        final String url = YOUTUBEI_V1_URL + PLAYER + "?"
+                + DISABLE_PRETTY_PRINT_PARAMETER;
+
+        return JsonUtils.toJsonObject(getValidJsonResponseBody(
+                getDownloader().postWithContentTypeJson(
+                        url, headers, body, localization)));
+    }
+
     public static JsonObject getVisionOsPlayerResponse(@Nonnull final ContentCountry contentCountry,
                                                        @Nonnull final Localization localization,
                                                        @Nonnull final String videoId,
